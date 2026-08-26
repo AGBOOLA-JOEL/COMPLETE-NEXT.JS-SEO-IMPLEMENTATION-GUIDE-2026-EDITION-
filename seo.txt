@@ -1,0 +1,1624 @@
+COMPLETE NEXT.JS SEO IMPLEMENTATION GUIDE (2026 EDITION)
+Repo Reference Doc — expanded from the PedroTech "NextJS 16 SEO Crash Course"
+and cross-referenced against official Next.js docs, Google Search Central,
+Vercel docs, and current (2026) technical-SEO writing.
+================================================================================
+
+Base source video: PedroTech - "NextJS 16 SEO Crash Course - Metadata, Robots,
+Sitemap, OpenGraph..." https://www.youtube.com/watch?v=cgq_HsDduSQ
+
+Purpose of this document: this is meant to live in the repo (e.g. /docs/seo.txt
+or similar) as the reference every contributor follows when adding a new
+route, page, or content type. Every section includes copy-pasteable code and
+the reasoning behind it, so it doubles as onboarding material.
+
+--------------------------------------------------------------------------------
+TABLE OF CONTENTS
+--------------------------------------------------------------------------------
+1.  Recommended Project File Structure for SEO
+2.  Environment Variables You Need
+3.  Rendering Strategy: Server Components vs. Client Components
+4.  Root Layout Setup: metadataBase, title templates, viewport, icons/manifest
+5.  Static Metadata (Metadata API)
+6.  Dynamic Metadata (generateMetadata)
+7.  robots.ts — including AI crawlers (GPTBot, ClaudeBot, PerplexityBot) + llms.txt
+8.  sitemap.ts — dynamic routes, large sites, images, multi-sitemap splitting
+9.  Canonical URLs & Duplicate Content Prevention
+10. Redirects & URL Hygiene (next.config.js, trailing slashes, params)
+11. JSON-LD Structured Data (Organization, WebSite, BreadcrumbList, Product,
+    Article, FAQPage, Review, VideoObject, @graph pattern)
+12. Dynamic Open Graph Images (next/og / ImageResponse)
+13. Core Web Vitals: next/image, next/font, next/script (LCP, INP, CLS)
+14. Semantic HTML & Accessibility for Crawlers
+15. not-found.tsx, error.tsx, and loading.tsx — SEO implications
+16. Pagination & Infinite Scroll SEO
+17. Rendering Strategy for SEO: SSG vs. SSR vs. ISR vs. PPR
+18. Google Search Console: verification, sitemap submission, monitoring
+19. Internationalization / hreflang (if your app has multiple locales)
+20. Auditing: Lighthouse, Rich Results Test, PageSpeed Insights, CrUX
+21. Common Mistakes That Silently Kill Next.js SEO
+22. Production Launch Checklist
+23. Further Reading — articles, docs, and YouTube videos used in this research
+
+================================================================================
+SECTION 1: RECOMMENDED PROJECT FILE STRUCTURE FOR SEO
+================================================================================
+
+Keep every SEO-relevant file at the `app/` root so it's impossible to miss
+during a code review. A typical structure:
+
+--------------------------------------------------------------------------------
+app/
+├── layout.tsx                  # root layout: metadataBase, title template,
+│                                # viewport, Organization/WebSite JSON-LD
+├── page.tsx                    # homepage
+├── robots.ts                   # -> /robots.txt
+├── sitemap.ts                  # -> /sitemap.xml
+├── icon.tsx | icon.png         # -> favicon (auto-detected file convention)
+├── apple-icon.png              # -> apple-touch-icon
+├── opengraph-image.tsx         # default/fallback OG image for the site
+├── manifest.ts | manifest.json # PWA manifest (also read by some crawlers)
+├── not-found.tsx               # custom 404, must NOT return 200
+├── error.tsx                   # client error boundary
+├── (marketing)/
+│   ├── about/
+│   │   └── page.tsx            # static metadata example
+│   └── pricing/
+│       └── page.tsx
+├── blog/
+│   ├── page.tsx                # blog index — generateMetadata optional
+│   ├── [slug]/
+│   │   ├── page.tsx            # generateMetadata + Article JSON-LD
+│   │   └── opengraph-image.tsx # per-post dynamic OG image
+├── products/
+│   ├── [id]/
+│   │   ├── page.tsx            # generateMetadata + Product JSON-LD
+│   │   └── opengraph-image.tsx
+components/
+├── seo/
+│   ├── JsonLd.tsx               # reusable JSON-LD injector (Section 11)
+│   ├── Breadcrumbs.tsx          # visible breadcrumbs + BreadcrumbList schema
+│   └── OrganizationJsonLd.tsx
+lib/
+├── seo/
+│   ├── site-config.ts           # single source of truth: name, url, socials
+│   └── metadata-helpers.ts      # buildMetadata(), buildCanonical() helpers
+public/
+├── og-default.jpg               # 1200x630 fallback share image
+├── llms.txt                     # optional, curated (Section 7)
+--------------------------------------------------------------------------------
+
+The important idea here: `lib/seo/site-config.ts` should hold your domain,
+site name, social handles, and default OG image ONCE. Every metadata object
+across the repo imports from it instead of hardcoding strings — this is what
+prevents the "different pages, different domain spelling, different brand
+name capitalization" drift that causes duplicate-content and consistency
+problems at scale.
+
+--------------------------------------------------------------------------------
+// lib/seo/site-config.ts
+export const siteConfig = {
+  name: 'Amazing Recipes',
+  url: process.env.NEXT_PUBLIC_SITE_URL || 'https://example.com',
+  description: 'Find the best recipes in the world, crafted by expert chefs.',
+  defaultOgImage: '/og-default.jpg',
+  twitterHandle: '@amazingrecipes',
+  socials: {
+    twitter: 'https://twitter.com/amazingrecipes',
+    instagram: 'https://instagram.com/amazingrecipes',
+  },
+} as const;
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 2: ENVIRONMENT VARIABLES YOU NEED
+================================================================================
+
+  NEXT_PUBLIC_SITE_URL            Absolute production URL, no trailing slash.
+                                   Used by metadataBase, robots.ts, sitemap.ts.
+                                   e.g. https://example.com
+  GOOGLE_SITE_VERIFICATION        Token from Search Console (meta tag method).
+  BING_SITE_VERIFICATION          Token from Bing Webmaster Tools.
+  NEXT_PUBLIC_GA_ID               (optional) Analytics ID, loaded via next/script.
+
+Set `NEXT_PUBLIC_SITE_URL` per-environment (staging vs. production) in your
+hosting provider's dashboard — never hardcode the production domain as a
+fallback default that could silently apply in a preview/staging deploy, and
+never leave the `localhost:3000` default in place at build time for a
+production build. A cheap safeguard: fail the production build if this var
+is unset.
+
+--------------------------------------------------------------------------------
+// next.config.js (add near the top)
+if (process.env.NODE_ENV === 'production' && !process.env.NEXT_PUBLIC_SITE_URL) {
+  throw new Error('NEXT_PUBLIC_SITE_URL must be set for production builds.');
+}
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 3: SERVER COMPONENTS VS. CLIENT COMPONENTS FOR SEO
+================================================================================
+
+Core Principle: Default to React Server Components (RSC) for every route.
+`page.tsx` and `layout.tsx` should not have `'use client'` at the top unless
+truly unavoidable.
+
+Why crawlers favor Server Components:
+1. Googlebot, Bingbot, and other crawlers get fully-rendered HTML in the
+   initial HTTP response from a Server Component. Nothing to execute first.
+2. Client Components ship a JS bundle that must be downloaded, parsed, and
+   hydrated before the DOM the crawler cares about even exists. Google CAN
+   run JavaScript (via a headless Chromium render), but it happens in a
+   second, delayed "rendering wave" that is slower and less reliable —
+   other engines (many AI answer crawlers, some non-Google bots) may not
+   execute JS at all.
+3. AI crawlers in 2026 (GPTBot, ClaudeBot, PerplexityBot, etc.) generally do
+   NOT execute JavaScript. If your content only exists after client-side
+   rendering, it is invisible to both classic non-Google crawlers and to
+   most AI answer engines.
+
+Best Practice Pattern:
+- Keep `page.tsx` as a Server Component.
+- Push `'use client'` down to the smallest possible leaf component that
+  actually needs interactivity (onClick, useState, usePathname, etc).
+- A very common regression: a team adds `'use client'` to a page for ONE
+  dropdown or modal, and the entire component tree under that page becomes
+  client-rendered. Push the boundary down, not up.
+- Rule of thumb during code review: if a PR adds `'use client'` to a file
+  named `page.tsx` or `layout.tsx`, that's a flag to ask "can this be
+  isolated into a smaller component instead?" before approving.
+
+Code Example:
+--------------------------------------------------------------------------------
+// app/components/Navigation.tsx (Client Component - isolated, small)
+'use client';
+
+import { usePathname } from 'next/navigation';
+
+const links = [
+  { href: '/', label: 'Home' },
+  { href: '/products', label: 'Products' },
+  { href: '/pricing', label: 'Pricing' },
+];
+
+export default function Navigation() {
+  const pathname = usePathname();
+  return (
+    <nav aria-label="Main">
+      {links.map((link) => (
+        <a
+          key={link.href}
+          href={link.href}
+          aria-current={pathname === link.href ? 'page' : undefined}
+        >
+          {link.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+// app/products/page.tsx (Server Component - default, stays this way)
+import Navigation from '../components/Navigation';
+
+export default function ProductsPage() {
+  return (
+    <main>
+      <Navigation />
+      <h1>Our Products</h1>
+      <p>Browse our catalog of high-quality items.</p>
+    </main>
+  );
+}
+--------------------------------------------------------------------------------
+
+Verification tip: right-click a live page -> "View Page Source" (NOT
+"Inspect"). If your headline, product name, or article text is missing from
+that raw HTML, it's client-rendered and crawlers/AI bots may miss it. Do
+this check as part of PR review for any new page template, not just at
+launch.
+
+================================================================================
+SECTION 4: ROOT LAYOUT SETUP
+================================================================================
+
+This is the part most guides (including the base video) skip, and it's the
+#1 source of broken Open Graph images and canonical URLs in production.
+
+4a. metadataBase
+- Any relative URL you use anywhere in the Metadata API (an OG image path,
+  a canonical, an icon) gets resolved against `metadataBase` into an
+  absolute URL automatically. Without it, Next.js falls back to
+  `http://localhost:3000` during local builds, and that mistake regularly
+  ships to production — silently broken social previews, since nothing
+  errors at build time.
+
+4b. Title templates
+- Set a `title.template` once in the root layout so every child page only
+  has to provide its own short title, and Next.js appends your brand
+  consistently. Prevents identical/duplicate titles across pages, which
+  hurts rankings and CTR.
+
+4c. viewport (separate export as of Next.js 14+)
+- `themeColor` and `viewport` used to live inside `metadata`; they now need
+  their own exported `viewport` object, or Next.js will warn/ignore them.
+
+4d. Icons & manifest
+- `icon.tsx`/`icon.png`, `apple-icon.png` at the `app/` root are auto-
+  detected file conventions — no manual `<link>` tags needed.
+- A `manifest.ts` (or static `manifest.json`) is read by browsers for "Add
+  to Home Screen" and by some crawlers/AI agents as a structured summary of
+  your app's identity.
+
+Code Example: `app/layout.tsx`
+--------------------------------------------------------------------------------
+import type { Metadata, Viewport } from 'next';
+import { Inter } from 'next/font/google';
+import { siteConfig } from '@/lib/seo/site-config';
+
+const inter = Inter({ subsets: ['latin'], display: 'swap', adjustFontFallback: true });
+
+export const metadata: Metadata = {
+  metadataBase: new URL(siteConfig.url),
+  title: {
+    default: `${siteConfig.name} | Chef-Crafted Cooking Ideas`,
+    template: `%s | ${siteConfig.name}`,
+  },
+  description: siteConfig.description,
+  applicationName: siteConfig.name,
+  authors: [{ name: `${siteConfig.name} Team` }],
+  generator: 'Next.js',
+  referrer: 'origin-when-cross-origin',
+  formatDetection: { email: false, address: false, telephone: false },
+  openGraph: {
+    type: 'website',
+    siteName: siteConfig.name,
+    images: [{ url: siteConfig.defaultOgImage, width: 1200, height: 630 }],
+  },
+  twitter: {
+    card: 'summary_large_image',
+    creator: siteConfig.twitterHandle,
+  },
+  verification: {
+    google: process.env.GOOGLE_SITE_VERIFICATION,
+    other: { 'msvalidate.01': process.env.BING_SITE_VERIFICATION ?? '' },
+  },
+  manifest: '/manifest.json',
+};
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
+    { media: '(prefers-color-scheme: dark)', color: '#111827' },
+  ],
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" className={inter.className}>
+      <body>{children}</body>
+    </html>
+  );
+}
+--------------------------------------------------------------------------------
+
+Code Example: `app/manifest.ts`
+--------------------------------------------------------------------------------
+import type { MetadataRoute } from 'next';
+import { siteConfig } from '@/lib/seo/site-config';
+
+export default function manifest(): MetadataRoute.Manifest {
+  return {
+    name: siteConfig.name,
+    short_name: siteConfig.name,
+    description: siteConfig.description,
+    start_url: '/',
+    display: 'standalone',
+    background_color: '#ffffff',
+    theme_color: '#111827',
+    icons: [
+      { src: '/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png' },
+    ],
+  };
+}
+--------------------------------------------------------------------------------
+
+Now any child page can just set `title: 'About Us'` and it renders as
+"About Us | Amazing Recipes" automatically — consistent branding, zero
+duplicate titles, and every relative OG image path resolves correctly.
+
+================================================================================
+SECTION 5: STATIC METADATA (METADATA API)
+================================================================================
+
+Exporting a named `metadata` object from any `layout.tsx` or `page.tsx`
+injects the correct `<head>` tags. Page-level metadata overrides/merges with
+layout-level metadata (objects are shallow-merged, not deep-merged — if you
+set `openGraph` at the page level, you must repeat the fields you still want
+from the layout's `openGraph`, they don't automatically carry over field by
+field).
+
+Key properties:
+1. `title` — SERP headline, browser tab, social share title. Keep it under
+   ~60 characters or Google truncates it in the SERP.
+2. `description` — SERP snippet text. Directly affects click-through rate;
+   keep it 120-158 characters, write it like ad copy, not a summary. Note
+   Google sometimes rewrites your description to match the searcher's exact
+   query — writing a good one still raises the odds yours gets used as-is.
+3. `keywords` — Google has confirmed for years this field carries no
+   ranking weight. Fine to include for internal tooling, but don't rely on
+   it; description quality matters far more.
+4. `openGraph` — social preview protocol (Facebook, LinkedIn, Slack, iMessage,
+   Discord, WhatsApp).
+5. `twitter` — X/Twitter-specific card controls.
+6. `robots` — per-page indexing rules for crawlers.
+7. `alternates.canonical` — see Section 9.
+
+Code Example: `app/(marketing)/about/page.tsx`
+--------------------------------------------------------------------------------
+import type { Metadata } from 'next';
+
+export const metadata: Metadata = {
+  title: 'About Us',
+  description:
+    'Find the best recipes in the world, crafted by expert chefs and food enthusiasts.',
+
+  openGraph: {
+    title: 'About Amazing Recipes - World Class Cooking',
+    description: 'Find the best recipes in the world, crafted by expert chefs.',
+    url: '/about', // resolved against metadataBase automatically
+    type: 'website',
+    images: [
+      {
+        url: '/og/about.jpg', // resolved against metadataBase automatically
+        width: 1200,
+        height: 630,
+        alt: 'Amazing Recipes About Page Banner',
+      },
+    ],
+  },
+
+  twitter: {
+    card: 'summary_large_image',
+    title: 'About Amazing Recipes',
+    description: 'Find the best recipes in the world.',
+    images: ['/og/about.jpg'],
+  },
+
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      'max-snippet': -1,
+      'max-image-preview': 'large',
+      'max-video-preview': -1,
+    },
+  },
+
+  alternates: {
+    canonical: '/about',
+  },
+};
+
+export default function AboutPage() {
+  return (
+    <main>
+      <h1>About Amazing Recipes</h1>
+      <p>Welcome to our culinary platform.</p>
+    </main>
+  );
+}
+--------------------------------------------------------------------------------
+
+Reduce repetition with a small helper so every page doesn't hand-roll the
+full object:
+
+--------------------------------------------------------------------------------
+// lib/seo/metadata-helpers.ts
+import type { Metadata } from 'next';
+import { siteConfig } from './site-config';
+
+type PageMeta = {
+  title: string;
+  description: string;
+  path: string;          // e.g. '/about'
+  image?: string;        // defaults to siteConfig.defaultOgImage
+  noIndex?: boolean;
+};
+
+export function buildMetadata({ title, description, path, image, noIndex }: PageMeta): Metadata {
+  const ogImage = image ?? siteConfig.defaultOgImage;
+  return {
+    title,
+    description,
+    alternates: { canonical: path },
+    openGraph: {
+      title,
+      description,
+      url: path,
+      images: [{ url: ogImage, width: 1200, height: 630 }],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title,
+      description,
+      images: [ogImage],
+    },
+    robots: noIndex ? { index: false, follow: false } : { index: true, follow: true },
+  };
+}
+
+// Usage in any page.tsx:
+// export const metadata = buildMetadata({
+//   title: 'About Us',
+//   description: 'Find the best recipes in the world.',
+//   path: '/about',
+// });
+--------------------------------------------------------------------------------
+
+Workflow tip: generating full metadata objects by hand across dozens of
+pages is tedious. Pasting page content into an AI assistant to draft a
+first version, then manually reviewing title length, description CTR
+quality, and OG image paths, is a reasonable workflow — just always review;
+don't ship AI-generated titles/descriptions unread.
+
+================================================================================
+SECTION 6: DYNAMIC METADATA (generateMetadata)
+================================================================================
+
+Static metadata can't work for routes where content depends on a URL param,
+e.g. `/products/[id]` or `/blog/[slug]`. Export an async `generateMetadata`
+function instead.
+
+Code Example: `app/products/[id]/page.tsx`
+--------------------------------------------------------------------------------
+import type { Metadata } from 'next';
+import { cache } from 'react';
+
+type Props = {
+  params: Promise<{ id: string }>;
+};
+
+// Wrap non-fetch data access in React's cache() so generateMetadata and the
+// page component don't hit the database twice for the same request.
+const getProduct = cache(async (id: string) => {
+  const product = await db.product.findUnique({ where: { id } });
+  return product;
+});
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { id } = await params;
+  const product = await getProduct(id);
+
+  if (!product) {
+    return {
+      title: 'Product Not Found',
+      robots: { index: false, follow: false }, // don't let 404-content index
+    };
+  }
+
+  return {
+    title: `${product.name} - ${product.brand}`,
+    description: `${product.description} Price: ${product.price}. In stock: ${
+      product.inStock ? 'Yes' : 'No'
+    }.`,
+    alternates: {
+      canonical: `/products/${product.id}`,
+    },
+    openGraph: {
+      title: `${product.name} by ${product.brand}`,
+      description: product.description,
+      url: `/products/${product.id}`,
+      images: [{ url: product.image, width: 1200, height: 630 }],
+    },
+  };
+}
+
+export default async function ProductPage({ params }: Props) {
+  const { id } = await params;
+  const product = await getProduct(id);
+  if (!product) {
+    // Throwing here (or calling notFound()) triggers not-found.tsx (Section 15)
+    // and correctly returns a 404 status, instead of a 200 with "not found" text.
+    notFound();
+  }
+
+  return (
+    <main>
+      <h1>{product.name}</h1>
+      <p>Brand: {product.brand}</p>
+      <p>{product.description}</p>
+    </main>
+  );
+}
+--------------------------------------------------------------------------------
+
+Important correctness detail teams get wrong: returning a plain `<div>Product
+not found</div>` from the page component (instead of calling `notFound()`
+from `next/navigation`) makes the page respond with HTTP 200. Google treats
+that as a "soft 404" — a real, indexable-looking page with no content — which
+is actively worse for the domain than a clean 404. Always pair a missing-
+resource `generateMetadata` branch with an actual `notFound()` call in the
+page component itself.
+
+If `generateMetadata` and the page component both fetch the same data via
+`fetch()`, Next.js automatically dedupes identical requests made during the
+same render within App Router. If you're using a raw DB client (Prisma,
+Drizzle, etc.) instead of `fetch`, you MUST wrap the function in React's
+`cache()` yourself (as above) or you'll double-query on every request.
+
+================================================================================
+SECTION 7: ROBOTS CONFIGURATION (robots.ts) — INCLUDING AI CRAWLERS
+================================================================================
+
+Purpose: tells crawlers which routes they may or may not fetch, and points
+them at your sitemap. Create `app/robots.ts`; Next.js compiles it to
+`/robots.txt` at build time automatically — don't hand-maintain a static
+`public/robots.txt` alongside it, the two will conflict.
+
+2026 update — the crawler landscape is no longer just Googlebot/Bingbot.
+There are now separate, differently-purposed bots per AI company:
+
+  - GPTBot            -> OpenAI, used for MODEL TRAINING
+  - OAI-SearchBot      -> OpenAI, used for ChatGPT Search indexing
+  - ChatGPT-User        -> OpenAI, live fetch when a user asks ChatGPT about a URL
+  - ClaudeBot           -> Anthropic, used for MODEL TRAINING
+  - Claude-SearchBot    -> Anthropic, used for Claude's search/answer indexing
+  - anthropic-ai        -> Anthropic, general agent fetches
+  - PerplexityBot       -> Perplexity, search indexing
+  - Google-Extended     -> governs use of your content in Gemini/AI Overviews
+                            (separate from classic Googlebot, which handles
+                            normal Search indexing)
+  - CCBot               -> Common Crawl (feeds many other models' training sets)
+
+These serve different purposes: training vs. real-time answer citation.
+Blanket-blocking everything with `User-agent: * / Disallow: /` also blocks
+the bots that could cite and link back to you in AI answers. A common,
+reasonable 2026 policy: allow the search/citation bots, block or allow
+training bots based on your own preference, and always allow classic
+Googlebot/Bingbot.
+
+Code Example: `app/robots.ts`
+--------------------------------------------------------------------------------
+import type { MetadataRoute } from 'next';
+import { siteConfig } from '@/lib/seo/site-config';
+
+export default function robots(): MetadataRoute.Robots {
+  return {
+    rules: [
+      {
+        userAgent: '*',
+        allow: '/',
+        disallow: ['/api/', '/admin/', '/checkout/', '/*?*sessionid='],
+      },
+      {
+        userAgent: 'Googlebot',
+        allow: '/',
+        disallow: ['/admin/'],
+      },
+      // AI search/citation crawlers — explicitly welcomed
+      { userAgent: 'OAI-SearchBot', allow: '/' },
+      { userAgent: 'ChatGPT-User', allow: '/' },
+      { userAgent: 'Claude-SearchBot', allow: '/' },
+      { userAgent: 'PerplexityBot', allow: '/' },
+      // AI training crawlers — allow or block based on your own policy
+      { userAgent: 'GPTBot', allow: '/' },
+      { userAgent: 'ClaudeBot', allow: '/' },
+      { userAgent: 'Google-Extended', allow: '/' },
+      { userAgent: 'CCBot', disallow: '/' }, // example: opt out of Common Crawl
+      // Aggressive/low-value SEO scrapers
+      { userAgent: 'MJ12bot', disallow: '/' },
+      { userAgent: 'AhrefsBot', disallow: '/' },
+    ],
+    sitemap: `${siteConfig.url}/sitemap.xml`,
+  };
+}
+--------------------------------------------------------------------------------
+
+Testing this locally: run `next build && next start`, then visit
+`http://localhost:3000/robots.txt` and confirm it renders the rules you
+expect and — critically — that it's pointing at your real production
+domain's sitemap URL, not localhost, before you deploy.
+
+On llms.txt: you will see this recommended everywhere in 2026 content ("a
+robots.txt for LLMs"). Be clear-eyed about it — as of mid-2026, no major AI
+lab (OpenAI, Anthropic, Google, Meta, Mistral) has publicly confirmed their
+production systems read or act on `llms.txt`, and Google's Search team has
+said on the record they do not support it. It costs you almost nothing to
+add a small, hand-curated `public/llms.txt` (20-50 links to your most
+important pages, with one-line descriptions of what they contain) as a
+low-risk bet, but don't treat it as a proven ranking or citation lever, and
+don't auto-generate one from your whole sitemap — a bloated file is worse
+than none, since agents use it to decide what to fetch next, not to rank you.
+
+Example `public/llms.txt`:
+--------------------------------------------------------------------------------
+# Amazing Recipes
+
+> Recipe platform with chef-crafted recipes, cooking guides, and ingredient
+> substitution tools.
+
+## Core pages
+- [Recipes index](/recipes): full searchable recipe catalog
+- [About](/about): who we are and our editorial standards
+- [Pricing](/pricing): plan tiers and what's included
+
+## Guides
+- [Knife skills guide](/guides/knife-skills): beginner knife technique guide
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 8: XML SITEMAP GENERATION (sitemap.ts)
+================================================================================
+
+Purpose: master directory of every URL you want indexed, with priority,
+update frequency, and last-modified hints. Create `app/sitemap.ts`; Next.js
+serves it automatically at `/sitemap.xml`.
+
+Code Example: `app/sitemap.ts`
+--------------------------------------------------------------------------------
+import type { MetadataRoute } from 'next';
+import { siteConfig } from '@/lib/seo/site-config';
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const staticRoutes: MetadataRoute.Sitemap = [
+    { url: siteConfig.url, lastModified: new Date(), changeFrequency: 'weekly', priority: 1.0 },
+    { url: `${siteConfig.url}/about`, lastModified: new Date(), changeFrequency: 'monthly', priority: 0.8 },
+    { url: `${siteConfig.url}/products`, lastModified: new Date(), changeFrequency: 'daily', priority: 0.9 },
+  ];
+
+  // Dynamic routes: fetch real IDs/slugs from your DB/CMS.
+  // Only select fields you actually need — this runs at build/revalidate time.
+  const products = await db.product.findMany({
+    where: { published: true },
+    select: { id: true, updatedAt: true },
+  });
+
+  const productRoutes: MetadataRoute.Sitemap = products.map((p) => ({
+    url: `${siteConfig.url}/products/${p.id}`,
+    lastModified: p.updatedAt,
+    changeFrequency: 'weekly',
+    priority: 0.7,
+  }));
+
+  const posts = await db.post.findMany({
+    where: { published: true },
+    select: { slug: true, updatedAt: true },
+  });
+
+  const blogRoutes: MetadataRoute.Sitemap = posts.map((post) => ({
+    url: `${siteConfig.url}/blog/${post.slug}`,
+    lastModified: post.updatedAt,
+    changeFrequency: 'monthly',
+    priority: 0.6,
+  }));
+
+  return [...staticRoutes, ...productRoutes, ...blogRoutes];
+}
+--------------------------------------------------------------------------------
+
+For large sites (a single sitemap file has a hard cap of 50,000 URLs / 50MB
+uncompressed), split into multiple files using Next.js's `generateSitemaps`
+export, which serves them at `/sitemap/0.xml`, `/sitemap/1.xml`, etc:
+
+--------------------------------------------------------------------------------
+// app/sitemap.ts — multi-file pattern for large catalogs
+import type { MetadataRoute } from 'next';
+
+const URLS_PER_SITEMAP = 40000;
+
+export async function generateSitemaps() {
+  const totalProducts = await db.product.count({ where: { published: true } });
+  const sitemapCount = Math.ceil(totalProducts / URLS_PER_SITEMAP);
+  return Array.from({ length: sitemapCount }, (_, i) => ({ id: i }));
+}
+
+export default async function sitemap({ id }: { id: number }): Promise<MetadataRoute.Sitemap> {
+  const products = await db.product.findMany({
+    where: { published: true },
+    select: { id: true, updatedAt: true },
+    skip: id * URLS_PER_SITEMAP,
+    take: URLS_PER_SITEMAP,
+  });
+
+  return products.map((p) => ({
+    url: `${siteConfig.url}/products/${p.id}`,
+    lastModified: p.updatedAt,
+  }));
+}
+--------------------------------------------------------------------------------
+
+Note: check the exact `generateSitemaps` export signature against your
+installed Next.js version's docs before implementing — this API's shape has
+changed across minor versions.
+
+Only include URLs that are: indexable (not `noindex`), canonical (not a
+parameter variant), and return a real 200 status. A sitemap full of 404s or
+noindexed pages actively damages crawler trust in the file, and Search
+Console will start flagging "Submitted URL not found (404)" / "Submitted URL
+marked noindex" errors against it.
+
+================================================================================
+SECTION 9: CANONICAL URLS & DUPLICATE CONTENT PREVENTION
+================================================================================
+
+What: the designated master URL when multiple URLs serve identical/near-
+identical content. Filtering, sorting, tracking params, and session IDs all
+create accidental duplicates:
+  - https://store.com/products/123
+  - https://store.com/products/123?color=black
+  - https://store.com/products/123?color=black&size=15&utm_source=email
+
+Without a canonical, search engines may split ranking signal across all of
+these variants instead of consolidating it onto one, and may flag the
+domain for duplicate content.
+
+Implementation:
+- Add `alternates.canonical` in metadata (static or `generateMetadata`).
+- With `metadataBase` set (Section 4), you can use a relative path and
+  Next.js resolves it to an absolute URL — you no longer have to hardcode
+  the full domain on every single page.
+- For search/filter pages built on query params (`/products?category=shoes`),
+  canonical to the clean, unparameterized version (`/products`) unless the
+  filtered view has genuinely unique, valuable content worth indexing on its
+  own (in which case give it its own real route segment instead of a query
+  param, e.g. `/products/shoes`).
+
+Code Examples:
+--------------------------------------------------------------------------------
+// Static
+export const metadata: Metadata = {
+  title: 'About Us',
+  alternates: { canonical: '/about' },
+};
+
+// Dynamic
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { id } = await params;
+  return {
+    title: `Product ${id}`,
+    alternates: { canonical: `/products/${id}` },
+  };
+}
+
+// Search/filter page — canonicalize back to the clean parent route
+// app/products/page.tsx
+export const metadata: Metadata = {
+  title: 'All Products',
+  alternates: { canonical: '/products' }, // even when visited as /products?sort=price
+};
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 10: REDIRECTS & URL HYGIENE
+================================================================================
+
+10a. Permanent vs. temporary redirects
+Use `next.config.js` redirects for anything durable (renamed routes,
+deprecated pages, merged content) with `permanent: true` (HTTP 308) so
+crawlers transfer ranking signal to the new URL. Use `permanent: false`
+(HTTP 307) only for genuinely temporary situations (A/B tests, maintenance).
+
+--------------------------------------------------------------------------------
+// next.config.js
+module.exports = {
+  async redirects() {
+    return [
+      {
+        source: '/old-blog/:slug',
+        destination: '/blog/:slug',
+        permanent: true, // 308 — passes SEO value to the new URL
+      },
+      {
+        source: '/products/:id/reviews', // merged into the product page itself
+        destination: '/products/:id',
+        permanent: true,
+      },
+    ];
+  },
+};
+--------------------------------------------------------------------------------
+
+10b. Trailing slash consistency
+Pick one convention (Next.js defaults to no trailing slash) and enforce it
+everywhere — internal links, canonical tags, sitemap entries. Mixed usage
+(`/about` in your sitemap, `/about/` in your nav) creates avoidable duplicate-
+URL signals.
+
+10c. www vs. non-www / http vs. https
+Pick one canonical host and redirect everything else to it at the DNS/host
+level (or via `next.config.js` redirects if your hosting doesn't support
+host-level redirects). Never let both `https://example.com` and
+`https://www.example.com` serve identical content without one 301-redirecting
+to the other.
+
+================================================================================
+SECTION 11: JSON-LD STRUCTURED DATA
+================================================================================
+
+What: schema.org-standardized, machine-readable metadata embedded in the
+page. Powers rich results (star ratings, price, breadcrumbs, FAQ dropdowns,
+recipe cook times) and gives AI answer engines a clean, unambiguous summary
+of the page's facts.
+
+Implementation pattern: build a plain JS object, inject via a reusable
+component that renders a `<script type="application/ld+json">` tag. This is
+safe here specifically because you control the object's shape via
+`JSON.stringify` — never interpolate raw, unescaped user input as a string
+directly into the script tag's HTML.
+
+--------------------------------------------------------------------------------
+// components/seo/JsonLd.tsx — reusable injector, import this everywhere
+export function JsonLd({ data }: { data: Record<string, unknown> }) {
+  return (
+    <script
+      type="application/ld+json"
+      dangerouslySetInnerHTML={{ __html: JSON.stringify(data) }}
+    />
+  );
+}
+--------------------------------------------------------------------------------
+
+11a. Organization + WebSite schema (root layout, site-wide, homepage-scoped)
+--------------------------------------------------------------------------------
+// components/seo/OrganizationJsonLd.tsx
+import { JsonLd } from './JsonLd';
+import { siteConfig } from '@/lib/seo/site-config';
+
+export function OrganizationJsonLd() {
+  return (
+    <JsonLd
+      data={{
+        '@context': 'https://schema.org',
+        '@graph': [
+          {
+            '@type': 'Organization',
+            '@id': `${siteConfig.url}/#organization`,
+            name: siteConfig.name,
+            url: siteConfig.url,
+            logo: `${siteConfig.url}/logo.png`,
+            sameAs: Object.values(siteConfig.socials),
+          },
+          {
+            '@type': 'WebSite',
+            '@id': `${siteConfig.url}/#website`,
+            url: siteConfig.url,
+            name: siteConfig.name,
+            publisher: { '@id': `${siteConfig.url}/#organization` },
+          },
+        ],
+      }}
+    />
+  );
+}
+
+// app/layout.tsx — render once, in the root layout only
+import { OrganizationJsonLd } from '@/components/seo/OrganizationJsonLd';
+// ... inside <body>:
+// <OrganizationJsonLd />
+--------------------------------------------------------------------------------
+
+11b. BreadcrumbList schema (any nested page — pair with a visible breadcrumb
+     UI component, don't ship invisible/markup-only breadcrumbs)
+--------------------------------------------------------------------------------
+// components/seo/Breadcrumbs.tsx
+import Link from 'next/link';
+import { JsonLd } from './JsonLd';
+import { siteConfig } from '@/lib/seo/site-config';
+
+type Crumb = { name: string; path: string };
+
+export function Breadcrumbs({ items }: { items: Crumb[] }) {
+  return (
+    <>
+      <nav aria-label="Breadcrumb">
+        <ol>
+          {items.map((item, i) => (
+            <li key={item.path}>
+              {i < items.length - 1 ? (
+                <Link href={item.path}>{item.name}</Link>
+              ) : (
+                <span aria-current="page">{item.name}</span>
+              )}
+            </li>
+          ))}
+        </ol>
+      </nav>
+      <JsonLd
+        data={{
+          '@context': 'https://schema.org',
+          '@type': 'BreadcrumbList',
+          itemListElement: items.map((item, i) => ({
+            '@type': 'ListItem',
+            position: i + 1,
+            name: item.name,
+            item: `${siteConfig.url}${item.path}`,
+          })),
+        }}
+      />
+    </>
+  );
+}
+
+// Usage in app/products/[id]/page.tsx
+// <Breadcrumbs items={[
+//   { name: 'Home', path: '/' },
+//   { name: 'Products', path: '/products' },
+//   { name: product.name, path: `/products/${product.id}` },
+// ]} />
+--------------------------------------------------------------------------------
+
+11c. Product schema, with Review/AggregateRating (per-product page)
+--------------------------------------------------------------------------------
+export default async function ProductPage({ params }: Props) {
+  const { id } = await params;
+  const product = await getProduct(id);
+  if (!product) notFound();
+
+  return (
+    <main>
+      <JsonLd
+        data={{
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: product.name,
+          description: product.description,
+          image: product.image,
+          brand: { '@type': 'Brand', name: product.brand },
+          offers: {
+            '@type': 'Offer',
+            price: product.priceValue, // numeric string, no currency symbol
+            priceCurrency: 'USD',
+            availability: product.inStock
+              ? 'https://schema.org/InStock'
+              : 'https://schema.org/OutOfStock',
+            url: `${siteConfig.url}/products/${product.id}`,
+          },
+          ...(product.reviewCount > 0 && {
+            aggregateRating: {
+              '@type': 'AggregateRating',
+              ratingValue: product.rating,
+              reviewCount: product.reviewCount,
+            },
+          }),
+        }}
+      />
+      <h1>{product.name}</h1>
+      <p>{product.description}</p>
+    </main>
+  );
+}
+--------------------------------------------------------------------------------
+
+11d. Article schema (blog posts)
+--------------------------------------------------------------------------------
+<JsonLd
+  data={{
+    '@context': 'https://schema.org',
+    '@type': 'Article',
+    headline: post.title,
+    description: post.excerpt,
+    image: post.coverImage,
+    author: { '@type': 'Person', name: post.author.name },
+    publisher: {
+      '@type': 'Organization',
+      name: siteConfig.name,
+      logo: { '@type': 'ImageObject', url: `${siteConfig.url}/logo.png` },
+    },
+    datePublished: post.publishedAt.toISOString(),
+    dateModified: post.updatedAt.toISOString(),
+    mainEntityOfPage: { '@type': 'WebPage', '@id': `${siteConfig.url}/blog/${post.slug}` },
+  }}
+/>
+--------------------------------------------------------------------------------
+
+11e. FAQPage schema (FAQ sections) — highest-value block for AI answer
+     engines specifically, since Q&A pairs are the exact structure LLMs
+     extract most reliably for direct citation
+--------------------------------------------------------------------------------
+<JsonLd
+  data={{
+    '@context': 'https://schema.org',
+    '@type': 'FAQPage',
+    mainEntity: faqs.map((faq) => ({
+      '@type': 'Question',
+      name: faq.question,
+      acceptedAnswer: { '@type': 'Answer', text: faq.answer },
+    })),
+  }}
+/>
+--------------------------------------------------------------------------------
+
+Rules that apply to every JSON-LD block above:
+- The data in the JSON-LD MUST match what's actually visible on the page —
+  Google's structured data policies explicitly disallow marking up content
+  that isn't shown to users, and violations can trigger manual actions.
+- Validate every block in Google's Rich Results Test before shipping
+  (Section 20) — a single typo in a required field silently disqualifies
+  the whole block from rich results, with no visible error on the page.
+- Prefer one `@graph`-based script per page over many separate `<script>`
+  tags where the types are related (Organization+WebSite is the classic
+  case) — easier to maintain, same result.
+
+================================================================================
+SECTION 12: DYNAMIC OPEN GRAPH IMAGES (next/og)
+================================================================================
+
+Instead of one static banner reused for every share, Next.js can generate a
+unique social preview image per page at request time using JSX + CSS,
+rendered to PNG via `ImageResponse` (built on Vercel's Satori/resvg — no
+extra install needed in App Router).
+
+File convention: drop a special `opengraph-image.tsx` file into any route
+segment; Next.js treats it as a route handler automatically and wires the
+resulting image into that route's metadata for you — you don't need to
+manually set `openGraph.images` when this file exists in the same segment.
+
+Code Example: `app/blog/[slug]/opengraph-image.tsx`
+--------------------------------------------------------------------------------
+import { ImageResponse } from 'next/og';
+
+export const alt = 'Blog post cover image';
+export const size = { width: 1200, height: 630 };
+export const contentType = 'image/png';
+
+export default async function Image({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const post = await getPostBySlug(slug); // your data fetch
+
+  return new ImageResponse(
+    (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'linear-gradient(to bottom, #111827, #1f2937)',
+          color: 'white',
+          padding: '80px',
+        }}
+      >
+        <div style={{ fontSize: 64, fontWeight: 700, textAlign: 'center' }}>
+          {post.title}
+        </div>
+        <div style={{ fontSize: 32, marginTop: 24, opacity: 0.75 }}>
+          {post.author} · Amazing Recipes
+        </div>
+      </div>
+    ),
+    { ...size },
+  );
+}
+--------------------------------------------------------------------------------
+
+Loading a custom font (required — `ImageResponse` won't pick up fonts your
+app loads elsewhere via `next/font`; you must load raw binary yourself):
+--------------------------------------------------------------------------------
+import { ImageResponse } from 'next/og';
+
+// Load once at module scope, not inside the request handler, so it isn't
+// re-fetched on every single request.
+const interBold = fetch(
+  new URL('../../../assets/Inter-Bold.ttf', import.meta.url),
+).then((res) => res.arrayBuffer());
+
+export default async function Image() {
+  const fontData = await interBold;
+  return new ImageResponse(
+    (<div style={{ fontFamily: 'Inter' }}>Hello</div>),
+    {
+      width: 1200,
+      height: 630,
+      fonts: [{ name: 'Inter', data: fontData, weight: 700, style: 'normal' }],
+    },
+  );
+}
+--------------------------------------------------------------------------------
+
+Notes:
+- `opengraph-image` routes are statically cached by default unless they use
+  a request-time API. Good — free CDN caching per unique slug.
+- Add your OG image route to `Allow` in `robots.ts` if it lives under a path
+  you otherwise disallow (e.g. `/api/`), or social crawlers can't fetch it.
+- After deploying a fix, social platforms (Facebook, LinkedIn, X, Slack)
+  cache the OLD preview aggressively per-URL. Use each platform's own
+  debugger/inspector tool to force a re-scrape — a normal refresh won't do it:
+  Facebook Sharing Debugger, LinkedIn Post Inspector, X Card Validator.
+- If you don't create a per-route `opengraph-image.tsx`, make sure the root
+  `app/opengraph-image.tsx` (or the `openGraph.images` field in root
+  metadata) at least provides a sane site-wide fallback — never ship with no
+  OG image at all, or link shares render as bare text.
+
+================================================================================
+SECTION 13: CORE WEB VITALS — next/image, next/font, next/script
+================================================================================
+
+Core Web Vitals are a confirmed Google ranking signal, measured from real
+user field data (Chrome UX Report, 75th percentile over 28 days), not just
+lab scores. 2026 thresholds:
+  - LCP (Largest Contentful Paint) — under 2.5s
+  - INP (Interaction to Next Paint) — under 200ms (replaced FID in 2024)
+  - CLS (Cumulative Layout Shift) — under 0.1
+
+13a. next/image (LCP + CLS)
+- Always set `priority` on the single above-the-fold hero/LCP image only —
+  it disables lazy-loading and adds a `<link rel="preload">`. Marking
+  multiple images `priority` makes them compete for bandwidth and can hurt
+  LCP instead of helping it.
+- Always provide `width`/`height` (or use `fill` with a sized container) so
+  the browser reserves layout space before the image loads — this is what
+  actually prevents CLS.
+- Set `sizes` accurately for responsive images (e.g.
+  `sizes="(max-width: 768px) 100vw, 50vw"`) so the browser doesn't download
+  a 2000px image on a 400px mobile viewport.
+- Next.js serves AVIF/WebP automatically through its Image Optimization API
+  — no manual format conversion needed.
+- For remote images (CMS-hosted, user-uploaded), configure `images.remotePatterns`
+  in `next.config.js`, or the Image Optimization API will refuse to
+  optimize them:
+
+--------------------------------------------------------------------------------
+// next.config.js
+module.exports = {
+  images: {
+    remotePatterns: [
+      { protocol: 'https', hostname: 'cdn.example.com' },
+      { protocol: 'https', hostname: '*.your-cms.com' },
+    ],
+  },
+};
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+import Image from 'next/image';
+
+// Hero / LCP image — exactly one per page
+<Image
+  src="/hero.jpg"
+  alt="Chef plating a finished dish in a professional kitchen"
+  width={1600}
+  height={900}
+  priority
+  sizes="100vw"
+/>
+
+// Below-the-fold gallery images — no priority, lazy by default
+<Image
+  src={product.image}
+  alt={`${product.name} product photo`}
+  width={800}
+  height={600}
+  sizes="(max-width: 768px) 100vw, 50vw"
+/>
+--------------------------------------------------------------------------------
+
+13b. next/font (CLS, mostly)
+- Self-hosts Google Fonts at build time — removes the extra round-trip to
+  fonts.googleapis.com entirely, which also happens to be a privacy win in
+  some jurisdictions (no third-party request leaking visitor IPs to Google
+  Fonts' CDN).
+- Use `display: 'swap'` and `adjustFontFallback: true` to minimize the
+  layout shift that happens when a fallback font is swapped for the real one.
+
+--------------------------------------------------------------------------------
+import { Inter } from 'next/font/google';
+
+const inter = Inter({
+  subsets: ['latin'],
+  display: 'swap',
+  adjustFontFallback: true,
+  variable: '--font-inter',
+});
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" className={inter.variable}>
+      <body>{children}</body>
+    </html>
+  );
+}
+--------------------------------------------------------------------------------
+
+13c. next/script (INP)
+- `strategy="afterInteractive"` for analytics — runs right after hydration,
+  not blocking initial paint.
+- `strategy="lazyOnload"` for non-critical third parties (chat widgets,
+  support widgets) — loads during idle time.
+- Never load third-party scripts with a plain `<script>` tag in the head;
+  that's render-blocking by default and directly hurts LCP.
+
+--------------------------------------------------------------------------------
+import Script from 'next/script';
+
+<Script
+  src="https://www.googletagmanager.com/gtag/js?id=G-XXXXXXX"
+  strategy="afterInteractive"
+/>
+<Script id="chat-widget" strategy="lazyOnload" src="https://widget.example.com/embed.js" />
+--------------------------------------------------------------------------------
+
+Architectural root cause of most Next.js INP failures: an entire page tree
+being client-rendered because of one interactive leaf (Section 3's warning
+again — this is the single most common real-world regression, worth
+repeating because it's this common).
+
+Monitoring: Google Search Console's "Core Web Vitals" report (real field
+data, segmented by URL group), the `web-vitals` npm package wired to your
+analytics endpoint for real user monitoring, and Lighthouse/PageSpeed
+Insights for lab data during development. Field data (Search Console, CrUX)
+is what actually affects rankings — lab data (Lighthouse) is a proxy you use
+during development, not the ranking signal itself.
+
+--------------------------------------------------------------------------------
+// app/layout.tsx or a dedicated client component — real user monitoring
+'use client';
+import { useReportWebVitals } from 'next/web-vitals';
+
+export function WebVitalsReporter() {
+  useReportWebVitals((metric) => {
+    // send to your analytics endpoint
+    navigator.sendBeacon('/api/vitals', JSON.stringify(metric));
+  });
+  return null;
+}
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 14: SEMANTIC HTML & ACCESSIBILITY FOR CRAWLERS
+================================================================================
+
+Crawlers parse structural HTML to understand page layout and content
+importance. Replace generic `<div>` soup with:
+  - `<nav>` for navigation blocks
+  - `<header>` for page/section headers
+  - `<main>` for primary content (exactly one per page)
+  - `<article>` for self-contained content (blog posts, products)
+  - `<aside>` for tangential content (sidebars, related links)
+  - `<footer>` for footer content
+
+Also required, and frequently skipped:
+  - Exactly one `<h1>` per page, describing the page's primary topic.
+  - Logical heading order (don't skip from `<h1>` to `<h4>`) — treat headings
+    as a document outline, not a font-size shortcut.
+  - Descriptive `alt` text on every `next/image` — required for image
+    search indexing and for accessibility; missing `alt` is one of the
+    most common Lighthouse SEO-score deductions. Decorative images should
+    use `alt=""` explicitly (not omit the attribute) so screen readers skip
+    them cleanly.
+  - Descriptive link text ("Read the pricing guide" — not "click here" or
+    bare "here"). This is also exactly what improves Google sitelink
+    quality, since Google pulls sitelink titles from anchor text in many
+    cases.
+  - Form inputs need associated `<label>` elements, not just placeholder text.
+
+================================================================================
+SECTION 15: not-found.tsx, error.tsx, AND loading.tsx — SEO IMPLICATIONS
+================================================================================
+
+15a. `app/not-found.tsx`
+Triggered by calling `notFound()` from `next/navigation`, or automatically
+for unmatched routes. Correctly returns HTTP 404 — critical, since a
+missing-resource page that returns 200 is a "soft 404" that Google
+explicitly flags and that wastes crawl budget.
+
+--------------------------------------------------------------------------------
+// app/not-found.tsx
+export const metadata = {
+  title: 'Page Not Found',
+  robots: { index: false, follow: false },
+};
+
+export default function NotFound() {
+  return (
+    <main>
+      <h1>404 — Page Not Found</h1>
+      <p>The page you're looking for doesn't exist.</p>
+      <a href="/">Return home</a>
+    </main>
+  );
+}
+--------------------------------------------------------------------------------
+
+15b. `app/error.tsx`
+Must be a Client Component (`'use client'` is required by the framework
+here — this is one of the legitimate, unavoidable cases). Runtime errors
+should NOT be indexable; this boundary already returns a non-200-implying
+error state, but double check your hosting/CDN isn't caching an error page
+with a 200 status.
+
+15c. `app/loading.tsx`
+Purely a UX affordance (instant loading UI via React Suspense) — it has no
+independent metadata and isn't itself an indexing concern, but a loading
+state that hangs too long before real content streams in can look like an
+empty page to a crawler taking a rendering snapshot. Keep loading states
+genuinely brief; if a route is slow enough that `loading.tsx` shows for
+seconds, that's a Core Web Vitals problem to fix at the data-fetching layer,
+not something to paper over.
+
+================================================================================
+SECTION 16: PAGINATION & INFINITE SCROLL SEO
+================================================================================
+
+- Give every paginated page a real, crawlable URL (`/blog?page=2` or,
+  better, `/blog/page/2`) — content that only loads via a "Load More"
+  button with no corresponding URL is invisible to crawlers that don't
+  execute JS, and even Google's JS-rendering pass may not reliably trigger
+  scroll-based or click-based loading.
+- Each paginated page needs its own unique title/description (e.g. "Blog —
+  Page 2 of 14") and its own canonical pointing to itself, not back to page 1
+  — treating every paginated page as a duplicate of page 1 gets the deeper
+  pages excluded from the index entirely.
+- `rel="next"`/`rel="prev"` link tags are no longer used by Google (deprecated
+  by Google in 2019) — don't bother implementing them for Google's sake, but
+  they're harmless if a CMS adds them automatically.
+- For infinite scroll UIs aimed at humans, still generate real paginated
+  URLs server-side for crawlers, and progressively enhance with client-side
+  infinite scroll on top — don't make the paginated URL the only way a
+  crawler can reach page 3+ content while a human never sees it.
+
+================================================================================
+SECTION 17: RENDERING STRATEGY FOR SEO — SSG vs. SSR vs. ISR vs. PPR
+================================================================================
+
+All four deliver full server-rendered HTML to crawlers — the choice is about
+freshness vs. speed, not about SEO-visibility itself (client-only rendering
+is the only one that actually hurts crawlability).
+
+  - SSG (default for content with no dynamic segments and no per-request
+    data) — fastest possible response, generated at build time. Best for
+    marketing pages, static docs.
+  - ISR (`export const revalidate = 3600` or per-fetch `next: { revalidate }`)
+    — static speed with periodic background regeneration. Best for content
+    that changes occasionally: product catalogs, blog indexes.
+  - SSR (`export const dynamic = 'force-dynamic'`, or any route reading
+    request-time data like cookies/headers) — always fresh, costs a render
+    per request. Best for logged-in/personalized content that shouldn't be
+    cached anyway (SEO is largely moot here — personalized content
+    generally shouldn't be indexed).
+  - PPR (Partial Prerendering) — serves a static shell instantly while
+    streaming in dynamic parts. Version-specific feature; check current
+    Next.js docs for your installed version's stability status before
+    treating it as a default production strategy.
+
+Practical rule for an SEO-facing route: if the page's content is the same
+for every visitor and doesn't need to be instantly fresh to the second, use
+SSG or ISR — it's faster for both users and crawlers, and speed itself
+lifts Core Web Vitals and thus rankings.
+
+--------------------------------------------------------------------------------
+// ISR example — app/blog/[slug]/page.tsx
+export const revalidate = 3600; // regenerate at most once per hour
+
+export default async function BlogPostPage({ params }: Props) {
+  const { slug } = await params;
+  const post = await getPostBySlug(slug);
+  if (!post) notFound();
+  return <article>{/* ... */}</article>;
+}
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 18: GOOGLE SEARCH CONSOLE SETUP
+================================================================================
+
+1. Verify ownership. Fastest method for Next.js: the `verification.google`
+   field in root metadata (Section 4) — Google gives you a meta tag value,
+   paste just the content string into that field, redeploy, click Verify.
+   (Domain-level verification via DNS TXT record is more robust if you
+   control DNS and want to cover all subdomains at once.)
+2. Submit your sitemap: Search Console -> Sitemaps -> enter `sitemap.xml`
+   (resolves to `https://yourdomain.com/sitemap.xml`).
+3. Use URL Inspection on key pages after each major metadata/routing change
+   to confirm Google's rendered HTML matches what you expect, and to request
+   indexing for newly changed high-priority pages.
+4. Check Coverage / Indexing reports regularly for crawl errors, unexpected
+   noindex tags, or soft-404s.
+5. Check the Core Web Vitals report (Section 13) and the Enhancements
+   reports for structured data errors.
+6. Repeat verification + sitemap submission in Bing Webmaster Tools — Bing
+   also powers DuckDuckGo, Yahoo, and (in part) some AI answer engines, and
+   setup cost is minutes once you've already done Google's.
+
+================================================================================
+SECTION 19: INTERNATIONALIZATION / hreflang (IF APPLICABLE)
+================================================================================
+
+If your app serves multiple languages/regions, add `alternates.languages` in
+metadata so Google knows which URL to show to which locale, and to prevent
+duplicate-content penalties across locale variants:
+
+--------------------------------------------------------------------------------
+export const metadata: Metadata = {
+  alternates: {
+    canonical: '/en/about',
+    languages: {
+      'en-US': '/en/about',
+      'fr-FR': '/fr/about',
+      'x-default': '/en/about', // fallback for unmatched locales
+    },
+  },
+};
+--------------------------------------------------------------------------------
+
+Every localized URL should also self-reference in its own `languages` map
+(reciprocal hreflang — each variant lists all variants including itself),
+and locale switches should live at distinct URLs, never behind a client-side
+toggle with no URL change.
+
+Skip this section entirely if you're single-locale — adding hreflang to a
+single-language site does nothing but add noise.
+
+================================================================================
+SECTION 20: AUDITING TOOLS
+================================================================================
+
+1. Chrome DevTools -> Lighthouse tab -> select SEO (+ Performance,
+   Accessibility, Best Practices) -> Analyze page load. Run this on the
+   PRODUCTION build (`next build && next start`), not dev mode — dev-mode JS
+   is unminified and unoptimized, which produces misleadingly bad
+   Performance scores.
+2. Google Rich Results Test (search.google.com/test/rich-results) — paste a
+   live URL, validates every JSON-LD block and shows exactly which rich
+   result types are eligible.
+3. Schema Markup Validator (validator.schema.org) — stricter, spec-level
+   validation for JSON-LD syntax errors Rich Results Test might not flag.
+4. PageSpeed Insights (pagespeed.web.dev) — combines lab data with real CrUX
+   field data for any public URL, no login required.
+5. "View Page Source" (not DevTools "Inspect") on a live deployed page —
+   the fastest gut-check for "is my content actually in the server HTML."
+
+Common Lighthouse SEO issues and fixes:
+  - robots.txt URL mismatch — verify `NEXT_PUBLIC_SITE_URL` matches your
+    actual production domain, not a leftover localhost/staging value.
+  - Missing title/description — confirm every route exports complete
+    metadata (Section 4's title template makes this hard to forget).
+  - Missing image alt text — audit every `next/image` usage.
+  - Links without discernible text — icon-only links need `aria-label`.
+
+Suggested cadence: run Lighthouse + Rich Results Test on any PR that adds or
+meaningfully changes a page template, and run a full-site crawl audit
+(Screaming Frog or similar) quarterly to catch drift that individual PR
+reviews miss (orphaned pages, broken internal links, duplicate titles that
+crept in over time).
+
+================================================================================
+SECTION 21: COMMON MISTAKES THAT SILENTLY KILL NEXT.JS SEO
+================================================================================
+
+1. Forgetting `metadataBase` -> relative OG image/canonical URLs resolve to
+   `localhost:3000` in production. Silent — nothing errors, previews just
+   quietly break on every social platform.
+2. Slapping `'use client'` on `page.tsx` for one interactive element,
+   client-rendering the entire route's content.
+3. Identical title/description across many pages (template pages, paginated
+   lists) — dilutes rankings and duplicate-content signals.
+4. Returning a 200-status "not found" div instead of calling `notFound()` —
+   creates soft-404s.
+5. Sitemap listing noindexed, redirected, or 404 URLs.
+6. `robots.ts` accidentally disallowing `/` in production because an
+   environment variable meant to gate a staging deploy leaked through.
+7. No canonical on parameterized/filtered URLs (`?color=black&sort=price`),
+   causing duplicate-content dilution.
+8. JSON-LD with a typo in a required field, or JSON-LD describing content
+   that isn't actually visible on the page — silently drops rich-result
+   eligibility (or risks a manual action) with no visible error.
+9. Multiple images marked `priority` on the same page, hurting LCP instead
+   of helping it.
+10. Treating `keywords` metadata as meaningful for rankings (it isn't) while
+    neglecting `description` (which drives CTR — it is).
+11. Infinite-scroll or "Load More" content with no corresponding real URL —
+    invisible to crawlers.
+12. Never actually checking "View Page Source" on the deployed site, so a
+    Server/Client Component regression ships and sits undetected for months.
+13. Mixed trailing-slash or www/non-www usage across internal links,
+    canonicals, and the sitemap.
+
+================================================================================
+SECTION 22: PRODUCTION LAUNCH CHECKLIST
+================================================================================
+
+[ ] 1. Rendering: `page.tsx`/`layout.tsx` are Server Components; `'use
+       client'` isolated to small leaf components only.
+[ ] 2. Root layout exports `metadataBase`, a `title.template`, `viewport`,
+       icons/manifest, and site-wide `verification` tokens.
+[ ] 3. Every static route exports complete `metadata` (title, description,
+       openGraph, twitter, robots, canonical) — ideally via a shared
+       `buildMetadata()` helper.
+[ ] 4. Every dynamic route exports `generateMetadata()` with a 404 branch
+       that sets `robots: { index: false }` AND calls `notFound()` in the
+       page component itself (no soft-404s).
+[ ] 5. `app/robots.ts` created, covers classic bots + explicit rules for
+       AI search/training crawlers, points to the sitemap. Verified against
+       the real production domain, not localhost.
+[ ] 6. `app/sitemap.ts` created, includes all static + dynamic routes with
+       accurate `lastModified`, only indexable 200-status URLs. Split via
+       `generateSitemaps` if the catalog exceeds ~40,000 URLs.
+[ ] 7. `alternates.canonical` set on every route, absolute-resolved via
+       `metadataBase`; filtered/paginated views canonicalize correctly.
+[ ] 8. JSON-LD: Organization + WebSite on homepage; BreadcrumbList on nested
+       pages; Product/Article/FAQPage where relevant. All validated in Rich
+       Results Test, and all markup matches visible on-page content.
+[ ] 9. Redirects configured in `next.config.js` for any renamed/removed
+       routes (`permanent: true`); trailing-slash and www/non-www policy
+       consistent everywhere.
+[ ] 10. Dynamic OG images (or at minimum a static 1200x630 fallback) on
+        every shareable route; verified in each platform's link-preview
+        debugger after deploy.
+[ ] 11. Exactly one LCP image marked `priority`; all images have width/
+        height or `fill` in a sized container; `next/font` uses `swap`;
+        third-party scripts loaded via `next/script` with the right strategy.
+[ ] 12. Semantic HTML throughout: one `<h1>`, `<main>`/`<nav>`/`<header>`/
+        `<article>`/`<footer>`, alt text on all images, descriptive link text.
+[ ] 13. `not-found.tsx` returns a real 404; paginated routes have unique,
+        self-canonical URLs.
+[ ] 14. Google Search Console + Bing Webmaster Tools verified, sitemap
+        submitted, no unexpected coverage errors.
+[ ] 15. Lighthouse run against the PRODUCTION build, SEO + Performance +
+        Accessibility all reviewed, not just the score number.
+[ ] 16. "View Page Source" spot-check on 3-5 key pages confirms real content
+        is present without JS execution.
+[ ] 17. (Optional, low-priority) curated `public/llms.txt`, 20-50 links max,
+        added as a low-cost bet — not a substitute for anything above it.
+
+================================================================================
+SECTION 23: FURTHER READING
+================================================================================
+
+OFFICIAL DOCS (highest trust, check first when APIs change):
+- Next.js Metadata API — https://nextjs.org/docs/app/api-reference/functions/generate-metadata
+- Next.js ImageResponse — https://nextjs.org/docs/app/api-reference/functions/image-response
+- Next.js opengraph-image convention — https://nextjs.org/docs/app/api-reference/file-conventions/metadata/opengraph-image
+- Vercel OG Image Generation — https://vercel.com/docs/og-image-generation
+- Google: Learn about sitelinks — https://developers.google.com/search/docs/appearance/sitelinks
+- Schema.org — https://schema.org
+
+YOUTUBE VIDEOS:
+- PedroTech, "NextJS 16 SEO Crash Course" (base source for this doc) —
+  https://www.youtube.com/watch?v=cgq_HsDduSQ
+- "Next.js 14 - SEO & Metadata Tutorial (Complete Guide)" —
+  https://www.youtube.com/watch?v=a2ovCcxXqNo
+- "Next.js 15 Tutorial - 17 - Routing Metadata" —
+  https://www.youtube.com/watch?v=OldUurB0Wx8
+- "Next.js 13 new Metadata API with SEO support" —
+  https://www.youtube.com/watch?v=CIb0OthD_sM
+- "SEO in Next.js - The Ultimate Guide (Metadata, Sitemap...)" —
+  https://m.youtube.com/watch?v=wTGVHLyV09M
+- "Next.js Metadata SEO Mastery — Favicon, OG Tags & Twitter Cards" —
+  https://www.youtube.com/watch?v=uPdYINeDwk8
+
+ARTICLES / BLOGS (2026, cross-referenced for currency):
+- Next.js SEO Guide 2026: App Router, CWV & Structured Data (Pagepro) —
+  https://pagepro.co/blog/nextjs-seo/
+- Next.js 15 SEO: Complete Guide to Metadata & Optimization (DigitalApplied) —
+  https://www.digitalapplied.com/blog/nextjs-seo-guide
+- Next.js SEO — Complete Best Practices Guide (Mahesh Waghmare) —
+  https://maheshwaghmare.com/how-to/frameworks/nextjs/seo-best-practices/
+- Next.js SEO: Complete Implementation Guide for 2026 (Adeel Imran) —
+  https://adeelhere.com/blog/2025-12-09-complete-nextjs-seo-guide-from-zero-to-hero
+- Next.js SEO Guide 2026: Metadata, Schema & Performance (ModernWebSEO) —
+  https://www.modernwebseo.com/en/blog/nextjs-seo-guide-2026
+- Next.js SEO Guide for 2026: App Router, Metadata API, CWV (AppSEO) —
+  https://appseo.com/next-js-seo-guide-2026-app-router/
+- Technical SEO Next.js 2026 — Core Web Vitals (UZNEO) —
+  https://uzneo.uz/en/blog/tehnicheskoe-seo-nextjs-core-web-vitals-schema
+- Next.js Core Web Vitals 2026: Why LCP Isn't Just Your Images (Shubham Jha) —
+  https://shubhamjha.com/blog/core-web-vitals-nextjs-optimization
+- Dynamic Open Graph Images with Next.js ImageResponse (Matthew Swong) —
+  https://www.matthewswong.com/en/blog/nextjs-dynamic-og-image-generation/
+- AI Crawler Access Control: The 2026 Decision Matrix (DigitalApplied) —
+  https://www.digitalapplied.com/blog/ai-crawler-access-control-2026-robots-llms-txt-decision-matrix
+- LLMs.txt in 2026: The Full Guide (Limy) —
+  https://limy.ai/blog/llms.txt-in-2026-the-full-guide
+- Robots.txt & AI Crawlers in 2026: The Full Guide (DataImpulse) —
+  https://dataimpulse.com/blog/robots-txt-ai-crawlers/
+
+================================================================================
+End of Guide
